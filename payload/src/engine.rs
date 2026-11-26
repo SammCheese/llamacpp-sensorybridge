@@ -120,6 +120,16 @@ pub struct SenseSummary {
     pub n_layers: usize,
     pub min_layer: i32,
     pub max_layer: i32,
+    pub recommended_il_start: i32,
+    pub recommended_il_end: i32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LoadDirResult {
+    pub dir: String,
+    pub loaded: Vec<SenseSummary>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -268,8 +278,15 @@ impl SensoryState {
 
     pub fn insert_sense(&mut self, sense_name: &str, vec: SenseVector) -> String {
         let mut msg = format!(
-            "Loaded sense '{}' ({} layers [{}..={}], n_embd={}) from {}",
-            sense_name, vec.layers.len(), vec.min_layer, vec.max_layer, vec.n_embd, vec.path
+            "Loaded sense '{}' ({} layers [{}..={}], recommended {}..={}, n_embd={}) from {}",
+            sense_name,
+            vec.layers.len(),
+            vec.min_layer,
+            vec.max_layer,
+            vec.effective_il_start(),
+            vec.effective_il_end(),
+            vec.n_embd,
+            vec.path
         );
 
         if let Some(primary) = self.primary_model_info() {
@@ -285,9 +302,216 @@ impl SensoryState {
         msg
     }
 
-    pub fn load_gguf_cvec(&mut self, sense_name: &str, path: &str) -> Result<String, String> {
-        let vec = parse_gguf_cvec(path)?;
+    pub fn load_gguf_cvec(
+        &mut self,
+        sense_name: &str,
+        path: &str,
+        il_start: Option<i32>,
+        il_end: Option<i32>,
+    ) -> Result<String, String> {
+        let mut vec = parse_gguf_cvec(path)?;
+        if let Some(s) = il_start.filter(|&v| v > 0) {
+            vec.recommended_il_start = Some(s);
+        }
+        if let Some(e) = il_end.filter(|&v| v > 0) {
+            vec.recommended_il_end = Some(e);
+        }
         Ok(self.insert_sense(sense_name, vec))
+    }
+
+    /// Auto-load all `.gguf` control vectors in `dir`, applying recommended `il_start`/`il_end`
+    /// from `audit_report.json`, per-sense `.json` sidecars (in `dir` or `dir/senses`), or
+    /// embedded `sensory.recommended_il_start` / `sensory.recommended_il_end` GGUF metadata.
+    pub fn load_dir(&mut self, dir: &str) -> Result<LoadDirResult, String> {
+        let root = std::path::Path::new(dir);
+        if !root.exists() || !root.is_dir() {
+            return Err(format!("Directory does not exist: '{}'", dir));
+        }
+
+        // Collect recommended (il_start, il_end) from JSON files in `dir` and `dir/senses`
+        let mut json_bands: HashMap<String, (Option<i32>, Option<i32>)> = HashMap::new();
+        let mut json_paths_to_scan: Vec<std::path::PathBuf> = Vec::new();
+        for scan_dir in [root.to_path_buf(), root.join("senses")] {
+            if let Ok(entries) = std::fs::read_dir(&scan_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("json"))
+                            .unwrap_or(false)
+                    {
+                        json_paths_to_scan.push(p);
+                    }
+                }
+            }
+        }
+        // Scan audit_report.json first, then per-sense JSON files so explicit sidecars can override
+        json_paths_to_scan.sort_by_key(|p| {
+            let is_audit = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("audit_report.json"))
+                .unwrap_or(false);
+            (!is_audit, p.clone())
+        });
+
+        let extract_band = |obj: &serde_json::Map<String, serde_json::Value>| -> (Option<i32>, Option<i32>) {
+            let s = obj
+                .get("recommended_il_start")
+                .or_else(|| obj.get("il_start"))
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32)
+                .filter(|&v| v > 0);
+            let e = obj
+                .get("recommended_il_end")
+                .or_else(|| obj.get("il_end"))
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32)
+                .filter(|&v| v > 0);
+            (s, e)
+        };
+
+        for jp in json_paths_to_scan {
+            let Ok(text) = std::fs::read_to_string(&jp) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(obj) = val.as_object() else {
+                continue;
+            };
+
+            // Format A: audit_report.json -> { "senses": { "<name>": { "recommended_il_start": ..., "recommended_il_end": ... } } }
+            if let Some(senses_map) = obj.get("senses").and_then(|v| v.as_object()) {
+                for (name, entry) in senses_map {
+                    if let Some(eobj) = entry.as_object() {
+                        let (s, e) = extract_band(eobj);
+                        if s.is_some() || e.is_some() {
+                            json_bands.insert(name.to_lowercase(), (s, e));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Format B: single-sense JSON -> { "name": "...", "il_start": ..., "il_end": ... }
+            let (direct_s, direct_e) = extract_band(obj);
+            if direct_s.is_some() || direct_e.is_some() {
+                let raw_name = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| jp.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string()))
+                    .unwrap_or_default();
+                let clean = raw_name
+                    .strip_prefix("sense_")
+                    .unwrap_or(&raw_name)
+                    .to_lowercase();
+                if !clean.is_empty() {
+                    json_bands.insert(clean, (direct_s, direct_e));
+                }
+                continue;
+            }
+
+            // Format C: multi-sense JSON map -> { "<name>": { "il_start": ..., "il_end": ... } }
+            for (name, entry) in obj {
+                if let Some(eobj) = entry.as_object() {
+                    let (s, e) = extract_band(eobj);
+                    if s.is_some() || e.is_some() {
+                        json_bands.insert(name.to_lowercase(), (s, e));
+                    }
+                }
+            }
+        }
+
+        // Scan all *.gguf files in `dir`
+        let mut gguf_files: Vec<std::path::PathBuf> = Vec::new();
+        let entries = std::fs::read_dir(root)
+            .map_err(|e| format!("Failed to read directory '{}': {}", dir, e))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("gguf"))
+                    .unwrap_or(false)
+            {
+                gguf_files.push(p);
+            }
+        }
+        gguf_files.sort();
+
+        let mut loaded = Vec::new();
+        let mut skipped = Vec::new();
+        let mut errors = Vec::new();
+
+        for gp in gguf_files {
+            let fname = gp
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let stem = gp
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+
+            if stem.to_lowercase().starts_with("thought_axis") {
+                skipped.push(fname);
+                continue;
+            }
+
+            let path_str = gp.to_string_lossy().to_string();
+            match parse_gguf_cvec(&path_str) {
+                Ok(mut vec) => {
+                    let fallback_name = stem.strip_prefix("sense_").unwrap_or(&stem).to_string();
+                    let sense_name = vec
+                        .meta_name
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| fallback_name.clone());
+
+                    // JSON sidecar / audit_report overrides take precedence over GGUF metadata
+                    if let Some(&(js, je)) = json_bands
+                        .get(&sense_name.to_lowercase())
+                        .or_else(|| json_bands.get(&fallback_name.to_lowercase()))
+                    {
+                        if js.is_some() {
+                            vec.recommended_il_start = js;
+                        }
+                        if je.is_some() {
+                            vec.recommended_il_end = je;
+                        }
+                    }
+
+                    let summary = SenseSummary {
+                        name: sense_name.clone(),
+                        path: vec.path.clone(),
+                        n_embd: vec.n_embd,
+                        n_layers: vec.layers.len(),
+                        min_layer: vec.min_layer,
+                        max_layer: vec.max_layer,
+                        recommended_il_start: vec.effective_il_start(),
+                        recommended_il_end: vec.effective_il_end(),
+                    };
+                    let _ = self.insert_sense(&sense_name, vec);
+                    loaded.push(summary);
+                }
+                Err(err) => {
+                    errors.push(format!("{}: {}", fname, err));
+                }
+            }
+        }
+
+        Ok(LoadDirResult {
+            dir: root.to_string_lossy().to_string(),
+            loaded,
+            skipped,
+            errors,
+        })
     }
 
     pub fn unload_sense(&mut self, sense_name: &str) -> bool {
@@ -309,14 +533,14 @@ impl SensoryState {
         let start = self.il_start.unwrap_or_else(|| {
             self.senses
                 .values()
-                .map(|s| s.min_layer)
+                .map(|s| s.effective_il_start())
                 .min()
                 .unwrap_or(1)
         });
         let end = self.il_end.unwrap_or_else(|| {
             self.senses
                 .values()
-                .map(|s| s.max_layer)
+                .map(|s| s.effective_il_end())
                 .max()
                 .or_else(|| self.primary_model_info().map(|m| (m.n_layer - 1).max(1)))
                 .unwrap_or(1)
@@ -343,6 +567,8 @@ impl SensoryState {
                 n_layers: v.layers.len(),
                 min_layer: v.min_layer,
                 max_layer: v.max_layer,
+                recommended_il_start: v.effective_il_start(),
+                recommended_il_end: v.effective_il_end(),
             })
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
@@ -602,8 +828,8 @@ impl SensoryState {
             }
             if let Some(sense) = self.senses.get(name) {
                 if sense.n_embd == target_n_embd {
-                    let s = self.il_start.unwrap_or(sense.min_layer).max(1);
-                    let e = self.il_end.unwrap_or(sense.max_layer).min(max_valid_layer);
+                    let s = self.il_start.unwrap_or_else(|| sense.effective_il_start()).max(1);
+                    let e = self.il_end.unwrap_or_else(|| sense.effective_il_end()).min(max_valid_layer);
                     if s <= e {
                         contributions.push((name.clone(), strength, s, e));
                     }
@@ -635,12 +861,12 @@ impl SensoryState {
                 let s = imp
                     .il_start
                     .or(self.il_start)
-                    .unwrap_or(sense.min_layer)
+                    .unwrap_or_else(|| sense.effective_il_start())
                     .max(1);
                 let e = imp
                     .il_end
                     .or(self.il_end)
-                    .unwrap_or(sense.max_layer)
+                    .unwrap_or_else(|| sense.effective_il_end())
                     .min(max_valid_layer);
                 if s <= e {
                     contributions.push((imp.name.clone(), gain, s, e));
@@ -798,6 +1024,9 @@ mod tests {
             layers,
             min_layer,
             max_layer,
+            meta_name: None,
+            recommended_il_start: None,
+            recommended_il_end: None,
         }
     }
 
@@ -991,5 +1220,77 @@ mod tests {
         assert!(plan.set_eval_cb.is_none());
         assert_eq!(st.skipped_ctx_calls, 1);
         assert_eq!(st.active_impulses[0].remaining, 5);
+    }
+
+    #[test]
+    fn load_dir_reads_gguf_and_audit_report_recommended_bands() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sensory_payload_load_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Write a minimal valid GGUF with direction.1..direction.4 (n_embd = 2)
+        let write_mini_gguf = |path: &std::path::Path| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&4u64.to_le_bytes()); // 4 tensors
+            buf.extend_from_slice(&0u64.to_le_bytes()); // 0 kv
+            let mut data = Vec::new();
+            let mut offsets = Vec::new();
+            for il in 1..=4i32 {
+                let rem = data.len() % 32;
+                if rem != 0 {
+                    data.resize(data.len() + (32 - rem), 0);
+                }
+                offsets.push(data.len() as u64);
+                let v = [il as f32, 0.0f32];
+                for f in v {
+                    data.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            for (idx, il) in (1..=4i32).enumerate() {
+                let name = format!("direction.{}", il);
+                buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(&1u32.to_le_bytes());
+                buf.extend_from_slice(&2u64.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+                buf.extend_from_slice(&offsets[idx].to_le_bytes());
+            }
+            let rem = buf.len() % 32;
+            if rem != 0 {
+                buf.resize(buf.len() + (32 - rem), 0);
+            }
+            buf.extend_from_slice(&data);
+            std::fs::write(path, buf).unwrap();
+        };
+
+        write_mini_gguf(&tmp.join("sense_warm_touch.gguf"));
+        write_mini_gguf(&tmp.join("sense_sharp_jolt.gguf"));
+        write_mini_gguf(&tmp.join("thought_axis_gemma4.gguf")); // should be skipped
+
+        let audit = serde_json::json!({
+            "senses": {
+                "warm_touch": { "recommended_il_start": 2, "recommended_il_end": 3 },
+                "sharp_jolt": { "recommended_il_start": 3, "recommended_il_end": 4 }
+            }
+        });
+        std::fs::write(tmp.join("audit_report.json"), audit.to_string()).unwrap();
+
+        let mut st = SensoryState::new();
+        let res = st.load_dir(tmp.to_str().unwrap()).unwrap();
+        assert_eq!(res.loaded.len(), 2);
+        assert_eq!(res.skipped, vec!["thought_axis_gemma4.gguf".to_string()]);
+        assert!(res.errors.is_empty());
+
+        assert_eq!(st.senses["warm_touch"].effective_il_start(), 2);
+        assert_eq!(st.senses["warm_touch"].effective_il_end(), 3);
+        assert_eq!(st.senses["sharp_jolt"].effective_il_start(), 3);
+        assert_eq!(st.senses["sharp_jolt"].effective_il_end(), 4);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

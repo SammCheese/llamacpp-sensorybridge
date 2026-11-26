@@ -55,13 +55,18 @@ Start `llama-server.exe` (single-model or Router Mode) and load your model, then
 # Auto-detect and attach to the active llama-server.exe worker
 .\target\release\sensory_injector.exe
 
+# Attach AND auto-load all *.gguf senses in a folder (with recommended il_start/il_end from audit_report.json, sidecar JSONs, or GGUF metadata)
+.\target\release\sensory_injector.exe --senses-dir .\sensory_vectors
+
 # List all matching router & worker processes without injecting
 .\target\release\sensory_injector.exe --list llama-server.exe
 
-# Attach to a specific PID (or custom DLL path)
-.\target\release\sensory_injector.exe 55320
+# Attach to a specific PID (or custom DLL path) with auto-load
+.\target\release\sensory_injector.exe 55320 --senses-dir .\sensory_vectors
 .\target\release\sensory_injector.exe 55320 .\target\release\sensory_payload.dll
 ```
+
+You can also set `SENSORY_SENSES_DIR` in the worker's environment to auto-load a folder immediately on attach, or trigger folder loading at runtime via `POST /load-dir`.
 
 By default the bridge binds to `http://127.0.0.1:7777`. Set `SENSORY_PORT` in the worker's environment to change the base port; if the port is already occupied (e.g., multiple injected Router Mode workers), the payload automatically scans `base..base+16` and logs the bound URL to the worker console.
 
@@ -105,6 +110,7 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
 | --- | --- |
 | `GET /status` | Hook addresses, detected model/contexts, capabilities, config, loaded senses, ambient levels, and active impulses |
 | `POST /load` | Load a `.gguf` control vector as a named sense |
+| `POST /load-dir` | Auto-load all `.gguf` control vectors in a folder with recommended `il_start`/`il_end` from JSON/GGUF metadata |
 | `POST /unload` | Unload a sense and clear any impulses/ambient entries referencing it |
 | `POST /pulse` | Queue a live ASR sensory impulse |
 | `POST /ambient` | Set (or clear with `0.0`) a continuous background sense |
@@ -125,7 +131,16 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
   "il_end": 24
 }
 ```
-- `il_start` / `il_end` are optional; if set, they update the global layer override (clamped to `1..=(n_layer - 1)` at runtime).
+- `il_start` / `il_end` are optional; if set, they store that sense's recommended layer range (clamped to `1..=(n_layer - 1)` at runtime).
+
+#### `POST /load-dir`
+```json
+{
+  "dir": "C:\\path\\to\\sensory_vectors"
+}
+```
+- Loads all `*.gguf` files in `dir` (automatically skipping `thought_axis*.gguf` cache files).
+- Resolves each sense's per-sense recommended `il_start..=il_end` in priority order: per-sense `.json` sidecars (in `dir` or `dir/senses/`) > `audit_report.json` > embedded `sensory.recommended_il_start`/`sensory.recommended_il_end` GGUF metadata > tensor layer range.
 
 #### `POST /unload`
 ```json

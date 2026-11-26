@@ -352,6 +352,11 @@ struct LoadSenseReq {
 }
 
 #[derive(Deserialize)]
+struct LoadDirReq {
+    dir: String,
+}
+
+#[derive(Deserialize)]
 struct UnloadSenseReq {
     name: String,
 }
@@ -457,7 +462,7 @@ fn bind_http_server() -> Result<(Server, u16), String> {
     let mut last_err = String::new();
     for offset in 0..16u16 {
         let port = base_port.saturating_add(offset);
-        match Server::http(("127.0.0.1", port)) {
+        match Server::http(("0.0.0.0", port)) {
             Ok(server) => return Ok((server, port)),
             Err(e) => last_err = e.to_string(),
         }
@@ -551,6 +556,24 @@ unsafe fn init_bridge() {
 
     if let Ok(mut st) = STATE.lock() {
         st.hooked_targets = hooked.clone();
+        if let Ok(auto_dir) = std::env::var("SENSORY_SENSES_DIR") {
+            if !auto_dir.trim().is_empty() {
+                match st.load_dir(auto_dir.trim()) {
+                    Ok(res) => println!(
+                        "[SensoryBridge PID={}] Auto-loaded {} sense(s) from '{}' (skipped={}, errors={})",
+                        my_pid,
+                        res.loaded.len(),
+                        res.dir,
+                        res.skipped.len(),
+                        res.errors.len()
+                    ),
+                    Err(e) => eprintln!(
+                        "[SensoryBridge PID={}] SENSORY_SENSES_DIR auto-load failed: {}",
+                        my_pid, e
+                    ),
+                }
+            }
+        }
     }
 
     for (name, addr) in &hooked {
@@ -733,26 +756,56 @@ unsafe fn init_bridge() {
                 let _ = req.as_reader().read_to_string(&mut body);
                 match serde_json::from_str::<LoadSenseReq>(&body) {
                     Ok(cfg) => match STATE.lock() {
-                        Ok(mut st) => {
-                            if let Some(s) = cfg.il_start {
-                                st.il_start = Some(s.max(1));
-                            }
-                            if let Some(e) = cfg.il_end {
-                                st.il_end = Some(e.max(1));
-                            }
-                            match st.load_gguf_cvec(&cfg.name, &cfg.gguf_path) {
-                                Ok(msg) => (
+                        Ok(mut st) => match st.load_gguf_cvec(
+                            &cfg.name,
+                            &cfg.gguf_path,
+                            cfg.il_start,
+                            cfg.il_end,
+                        ) {
+                            Ok(msg) => (
+                                200,
+                                serde_json::json!({
+                                    "ok": true,
+                                    "worker_pid": my_pid,
+                                    "message": msg
+                                })
+                                .to_string(),
+                            ),
+                            Err(err) => (400, serde_json::json!({"ok": false, "error": err}).to_string()),
+                        },
+                        Err(_) => (500, serde_json::json!({"ok": false, "error": "state lock poisoned"}).to_string()),
+                    },
+                    Err(e) => (400, serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
+                }
+            }
+            (Method::Post, "/load-dir") => {
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                match serde_json::from_str::<LoadDirReq>(&body) {
+                    Ok(cfg) => match STATE.lock() {
+                        Ok(mut st) => match st.load_dir(&cfg.dir) {
+                            Ok(res) => {
+                                println!(
+                                    "[SensoryBridge PID={}] Loaded {} sense(s) from '{}'",
+                                    my_pid,
+                                    res.loaded.len(),
+                                    res.dir
+                                );
+                                (
                                     200,
                                     serde_json::json!({
                                         "ok": true,
                                         "worker_pid": my_pid,
-                                        "message": msg
+                                        "dir": res.dir,
+                                        "loaded": res.loaded,
+                                        "skipped": res.skipped,
+                                        "errors": res.errors,
                                     })
                                     .to_string(),
-                                ),
-                                Err(err) => (400, serde_json::json!({"ok": false, "error": err}).to_string()),
+                                )
                             }
-                        }
+                            Err(err) => (400, serde_json::json!({"ok": false, "error": err}).to_string()),
+                        },
                         Err(_) => (500, serde_json::json!({"ok": false, "error": "state lock poisoned"}).to_string()),
                     },
                     Err(e) => (400, serde_json::json!({"ok": false, "error": e.to_string()}).to_string()),
@@ -941,7 +994,7 @@ unsafe fn init_bridge() {
             _ => (
                 404,
                 serde_json::json!({
-                    "error": "Endpoints: GET /status, GET /telemetry, GET /telemetry/stream, POST /telemetry, POST /load, POST /unload, POST /pulse, POST /ambient, POST /config, POST /clear"
+                    "error": "Endpoints: GET /status, GET /telemetry, GET /telemetry/stream, POST /telemetry, POST /load, POST /load-dir, POST /unload, POST /pulse, POST /ambient, POST /config, POST /clear"
                 })
                 .to_string(),
             ),

@@ -33,6 +33,19 @@ pub struct SenseVector {
     pub layers: HashMap<i32, Vec<f32>>,
     pub min_layer: i32,
     pub max_layer: i32,
+    pub meta_name: Option<String>,
+    pub recommended_il_start: Option<i32>,
+    pub recommended_il_end: Option<i32>,
+}
+
+impl SenseVector {
+    pub fn effective_il_start(&self) -> i32 {
+        self.recommended_il_start.unwrap_or(self.min_layer).max(1)
+    }
+
+    pub fn effective_il_end(&self) -> i32 {
+        self.recommended_il_end.unwrap_or(self.max_layer).max(1)
+    }
 }
 
 fn read_u32<R: Read>(r: &mut R) -> std::io::Result<u32> {
@@ -176,6 +189,10 @@ pub fn parse_gguf_cvec_reader<R: Read + Seek>(r: &mut R, source_label: &str) -> 
     let n_kv = read_u64(r).map_err(|e| e.to_string())?;
 
     let mut alignment = GGUF_DEFAULT_ALIGNMENT;
+    let mut meta_name: Option<String> = None;
+    let mut recommended_il_start: Option<i32> = None;
+    let mut recommended_il_end: Option<i32> = None;
+
     for _ in 0..n_kv {
         let key = read_gguf_string(r).map_err(|e| e.to_string())?;
         let vtype = read_u32(r).map_err(|e| e.to_string())?;
@@ -191,6 +208,35 @@ pub fn parse_gguf_cvec_reader<R: Read + Seek>(r: &mut R, source_label: &str) -> 
             };
             if val > 0 {
                 alignment = val;
+            }
+        } else if key == "sensory.name" && vtype == GGUF_TYPE_STRING {
+            let val = read_gguf_string(r).map_err(|e| e.to_string())?;
+            if !val.trim().is_empty() {
+                meta_name = Some(val.trim().to_string());
+            }
+        } else if key == "sensory.recommended_il_start" {
+            match vtype {
+                GGUF_TYPE_INT32 => {
+                    let v = read_i32(r).map_err(|e| e.to_string())?;
+                    if v > 0 { recommended_il_start = Some(v); }
+                }
+                GGUF_TYPE_UINT32 => {
+                    let v = read_u32(r).map_err(|e| e.to_string())? as i32;
+                    if v > 0 { recommended_il_start = Some(v); }
+                }
+                _ => skip_gguf_value(r, vtype).map_err(|e| e.to_string())?,
+            }
+        } else if key == "sensory.recommended_il_end" {
+            match vtype {
+                GGUF_TYPE_INT32 => {
+                    let v = read_i32(r).map_err(|e| e.to_string())?;
+                    if v > 0 { recommended_il_end = Some(v); }
+                }
+                GGUF_TYPE_UINT32 => {
+                    let v = read_u32(r).map_err(|e| e.to_string())? as i32;
+                    if v > 0 { recommended_il_end = Some(v); }
+                }
+                _ => skip_gguf_value(r, vtype).map_err(|e| e.to_string())?,
             }
         } else {
             skip_gguf_value(r, vtype).map_err(|e| e.to_string())?;
@@ -321,6 +367,9 @@ pub fn parse_gguf_cvec_reader<R: Read + Seek>(r: &mut R, source_label: &str) -> 
         layers,
         min_layer,
         max_layer,
+        meta_name,
+        recommended_il_start,
+        recommended_il_end,
     })
 }
 

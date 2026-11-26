@@ -1,7 +1,10 @@
 use std::env;
 use std::ffi::CStr;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -168,34 +171,189 @@ fn select_worker(mut candidates: Vec<ProcessInfo>, target_name: &str) -> Option<
     Some(best)
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let payload = body.unwrap_or("");
+    let req = if body.is_some() {
+        format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            method, path, port, payload.len(), payload
+        )
+    } else {
+        format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            method, path, port
+        )
+    };
+
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+
+    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    Some((status, resp_body.to_string()))
+}
+
+fn wait_for_bridge_port(pid: u32, base_port: u16, timeout: Duration) -> Option<u16> {
+    let needle = format!("\"worker_pid\":{}", pid);
+    let needle_sp = format!("\"worker_pid\": {}", pid);
+    let deadline = Instant::now() + timeout;
+
+    while Instant::now() < deadline {
+        for offset in 0..16u16 {
+            let port = base_port.saturating_add(offset);
+            if let Some((200, body)) = http_request(port, "GET", "/status", None) {
+                if body.contains(&needle) || body.contains(&needle_sp) {
+                    return Some(port);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn auto_load_senses_dir(pid: u32, base_port: u16, dir: &str) {
+    let abs_dir = match std::fs::canonicalize(dir) {
+        Ok(p) => p.to_string_lossy().replace(r"\\?\", ""),
+        Err(_) => {
+            eprintln!("[!] Senses directory not found: '{}'", dir);
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "[*] Waiting for SensoryBridge HTTP API on PID {} to auto-load '{}' ...",
+        pid, abs_dir
+    );
+    let Some(port) = wait_for_bridge_port(pid, base_port, Duration::from_secs(5)) else {
+        eprintln!(
+            "[!] Timed out locating SensoryBridge HTTP API for PID {} on ports {}..{}",
+            pid,
+            base_port,
+            base_port.saturating_add(16)
+        );
+        std::process::exit(1);
+    };
+
+    let body = format!("{{\"dir\":\"{}\"}}", json_escape(&abs_dir));
+    match http_request(port, "POST", "/load-dir", Some(&body)) {
+        Some((status, resp)) if status >= 200 && status < 300 => {
+            println!("[+] Auto-loaded senses via http://127.0.0.1:{}/load-dir", port);
+            println!("    {}", resp);
+        }
+        Some((status, resp)) => {
+            eprintln!("[!] POST /load-dir failed (HTTP {}): {}", status, resp);
+            std::process::exit(1);
+        }
+        None => {
+            eprintln!("[!] Failed to send POST /load-dir to http://127.0.0.1:{}", port);
+            std::process::exit(1);
+        }
+    }
+}
+
 fn print_usage() {
     println!("Usage:");
-    println!("  sensory_injector [target_exe_or_pid] [dll_path]");
+    println!("  sensory_injector [target_exe_or_pid] [dll_path] [--senses-dir <folder>] [--port <base_port>]");
     println!("  sensory_injector --list [target_exe]");
     println!();
+    println!("Options:");
+    println!("  --senses-dir, -d <dir>   Auto-load all *.gguf cvecs in <dir> (with il_start/il_end from JSON/GGUF)");
+    println!("  --port <u16>             Base HTTP port to probe (default: SENSORY_PORT or 7777)");
+    println!("  --list                   List router & worker processes without injecting");
+    println!();
     println!("Examples:");
-    println!("  sensory_injector                              # auto-attach to llama-server.exe worker");
-    println!("  sensory_injector 12345                        # attach to specific PID");
-    println!("  sensory_injector --list llama-server.exe      # list router & worker PIDs");
+    println!("  sensory_injector --senses-dir .\\sensory_vectors");
+    println!("  sensory_injector 12345 --senses-dir C:\\Sensory\\sensory_vectors");
+    println!("  sensory_injector --list llama-server.exe");
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
 
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        print_usage();
-        return;
+    let mut list_only = false;
+    let mut senses_dir: Option<String> = None;
+    let mut base_port: u16 = env::var("SENSORY_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(7777);
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < raw_args.len() {
+        match raw_args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            "--list" => {
+                list_only = true;
+            }
+            "--senses-dir" | "--load-dir" | "--dir" | "-d" => {
+                i += 1;
+                if i >= raw_args.len() {
+                    eprintln!("[!] Missing folder path after {}", raw_args[i - 1]);
+                    std::process::exit(1);
+                }
+                senses_dir = Some(raw_args[i].clone());
+            }
+            "--port" => {
+                i += 1;
+                if i >= raw_args.len() {
+                    eprintln!("[!] Missing port number after --port");
+                    std::process::exit(1);
+                }
+                base_port = raw_args[i].parse::<u16>().unwrap_or_else(|_| {
+                    eprintln!("[!] Invalid port: '{}'", raw_args[i]);
+                    std::process::exit(1);
+                });
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--senses-dir=") {
+                    senses_dir = Some(val.to_string());
+                } else if let Some(val) = other.strip_prefix("--load-dir=") {
+                    senses_dir = Some(val.to_string());
+                } else {
+                    positional.push(other.to_string());
+                }
+            }
+        }
+        i += 1;
     }
 
-    let list_only = args.get(1).map(|s| s == "--list").unwrap_or(false);
-    let target = if list_only {
-        args.get(2).map(|s| s.as_str()).unwrap_or("llama-server.exe")
-    } else {
-        args.get(1).map(|s| s.as_str()).unwrap_or("llama-server.exe")
-    };
+    let target = positional
+        .first()
+        .map(|s| s.as_str())
+        .unwrap_or("llama-server.exe");
 
-    let dll_path: PathBuf = if !list_only && args.len() >= 3 {
-        PathBuf::from(&args[2])
+    let dll_path: PathBuf = if !list_only && positional.len() >= 2 {
+        PathBuf::from(&positional[1])
     } else {
         env::current_exe()
             .expect("Failed to determine current executable path")
@@ -247,9 +405,14 @@ fn main() {
     let (_, already_loaded) = unsafe { inspect_process_modules(pid, &payload_name_lower) };
     if already_loaded {
         println!(
-            "[!] '{}' is already loaded in PID {}! Skipping duplicate injection (restart worker to reload a rebuilt DLL).",
+            "[*] '{}' is already loaded in PID {}.",
             payload_name_lower, pid
         );
+        if let Some(ref dir) = senses_dir {
+            auto_load_senses_dir(pid, base_port, dir);
+        } else {
+            println!("    Skipping duplicate injection (restart worker to reload a rebuilt DLL).");
+        }
         return;
     }
 
@@ -361,7 +524,6 @@ fn main() {
         std::process::exit(1);
     }
 
-    // Note: on x64 GetExitCodeThread returns the low 32 bits of the HMODULE (0 on LoadLibraryW failure).
     if got_exit == 0 || exit_code == 0 {
         eprintln!(
             "[!] Remote LoadLibraryW returned NULL in PID {}! Check DLL path and runtime dependencies.",
@@ -370,8 +532,13 @@ fn main() {
         std::process::exit(1);
     }
 
-    println!(
-        "[+] Successfully attached to Worker PID {}! Check worker console for bound HTTP port (default http://127.0.0.1:7777).",
-        pid
-    );
+    println!("[+] Successfully attached to Worker PID {}!", pid);
+
+    if let Some(ref dir) = senses_dir {
+        auto_load_senses_dir(pid, base_port, dir);
+    } else if let Some(port) = wait_for_bridge_port(pid, base_port, Duration::from_secs(3)) {
+        println!("[+] SensoryBridge REST API is live at http://127.0.0.1:{}", port);
+    } else {
+        println!("[+] Check worker console for bound HTTP port (default http://127.0.0.1:{}).", base_port);
+    }
 }
