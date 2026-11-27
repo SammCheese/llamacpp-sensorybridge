@@ -1,15 +1,15 @@
 # Sensory Engine (Sensory Bridge for `llama.cpp`)
 
-> **Disclaimer:** This project was largely written and iterated on with AI assistance. It performs low-level Windows process injection (`LoadLibraryW`) and runtime function detouring inside `llama-server.exe`. Review the source before running it, use it only on your own local processes, and expect rough edges.
+> **Disclaimer:** This project was largely written and iterated on with AI assistance. It performs low-level process injection (`LoadLibraryW` on Windows, `ptrace`/`dlopen` or `LD_PRELOAD` on Linux) and runtime function detouring inside `llama-server`. Review the source before running it, use it only on your own local processes, and expect rough edges.
 
-A Windows x64 runtime steering bridge for `llama-server.exe` that injects, blends, and decays GGUF control vectors ("senses") token-by-token directly in the model's residual stream — without touching prompts or restarting the server.
+A Windows x64 and Linux (`x86_64`, plus `aarch64` via `LD_PRELOAD`) runtime steering bridge for `llama-server` that injects, blends, and decays GGUF control vectors ("senses") token-by-token directly in the model's residual stream — without touching prompts or restarting the server.
 
 ## Overview
 
 The workspace consists of two Rust crates:
 
-- **`sensory_injector`** ([injector/src/main.rs](injector/src/main.rs)) — CLI injector that locates active `llama-server.exe` worker processes (including Router Mode workers with `llama.dll` loaded), checks for duplicate loads, and injects `sensory_payload.dll` via `LoadLibraryW`.
-- **`sensory_payload`** ([payload/src/lib.rs](payload/src/lib.rs)) — Injected DLL that hooks `llama_process` (and legacy `llama_decode`) inside `llama.dll`, auto-detects model dimensions (`n_embd`, `n_layer`, `n_layer_nextn`), skips auxiliary MTP/draft contexts, and serves an HTTP REST + Server-Sent Events (SSE) API on `127.0.0.1:7777`.
+- **`sensory_injector`** ([injector/src/main.rs](injector/src/main.rs)) — CLI injector that locates active `llama-server` worker processes (including Router Mode workers with `llama.dll` / `libllama.so` loaded), checks for duplicate loads, and injects the payload via `LoadLibraryW` (Windows), `ptrace` + `dlopen` (Linux `x86_64`), or `--launch` `LD_PRELOAD` (Linux `x86_64` & `aarch64`, zero root).
+- **`sensory_payload`** ([payload/src/lib.rs](payload/src/lib.rs)) — Shared library (`sensory_payload.dll` / `libsensory_payload.so`) that hooks `llama_process` (and legacy `llama_decode`) inside `llama.dll` / `libllama.so`, auto-detects model dimensions (`n_embd`, `n_layer`, `n_layer_nextn`), skips auxiliary MTP/draft contexts, and serves an HTTP REST + Server-Sent Events (SSE) API on `127.0.0.1:7777`.
 
 ### Features
 
@@ -27,14 +27,14 @@ The workspace consists of two Rust crates:
 
 ## Requirements
 
-- Windows x64
-- Rust toolchain (MSVC target)
-- `llama-server.exe` dynamically linked against `llama.dll` (tested with `BUILD_SHARED_LIBS=ON`)
+- **Windows x64** (MSVC Rust toolchain) or **Linux** (`x86_64` for both runtime `ptrace` attach and `LD_PRELOAD`; `aarch64` via `LD_PRELOAD`)
+- Rust toolchain (`cargo`)
+- `llama-server` dynamically linked against `llama.dll` / `libllama.so` (built with `-DBUILD_SHARED_LIBS=ON`)
 
 ## Building
 
-```powershell
-# Run unit tests (GGUF parser, ASR envelopes, keep_warm, decode_only, MTP skipping, proprioception)
+```bash
+# Run unit tests (GGUF parser, ASR envelopes, keep_warm, decode_only, MTP skipping, proprioception, Linux /proc parsers)
 cargo test --workspace
 
 # Build release binaries
@@ -42,12 +42,12 @@ cargo build --workspace --release
 ```
 
 Outputs:
-- `target\release\sensory_injector.exe`
-- `target\release\sensory_payload.dll`
+- Windows: `target\release\sensory_injector.exe`, `target\release\sensory_payload.dll`
+- Linux: `target/release/sensory_injector`, `target/release/libsensory_payload.so`
 
 ## Usage
 
-### 1. Attach to a Running `llama-server.exe`
+### 1A. Windows — Attach to a Running `llama-server.exe`
 
 Start `llama-server.exe` (single-model or Router Mode) and load your model, then run:
 
@@ -58,6 +58,12 @@ Start `llama-server.exe` (single-model or Router Mode) and load your model, then
 # Attach AND auto-load all *.gguf senses in a folder (with recommended il_start/il_end from audit_report.json, sidecar JSONs, or GGUF metadata)
 .\target\release\sensory_injector.exe --senses-dir .\sensory_vectors
 
+# Bind HTTP API to all network interfaces (0.0.0.0) instead of localhost-only
+.\target\release\sensory_injector.exe --host --senses-dir .\sensory_vectors
+
+# Or bind to a specific interface IP
+.\target\release\sensory_injector.exe --host 192.168.1.50
+
 # List all matching router & worker processes without injecting
 .\target\release\sensory_injector.exe --list llama-server.exe
 
@@ -66,9 +72,40 @@ Start `llama-server.exe` (single-model or Router Mode) and load your model, then
 .\target\release\sensory_injector.exe 55320 .\target\release\sensory_payload.dll
 ```
 
+### 1B. Linux — Launch with `LD_PRELOAD` (Recommended, No Root Needed) or Runtime Attach
+
+**Option 1 — Launch via `--launch` (`LD_PRELOAD`, works on `x86_64` and `aarch64`, no `sudo` / `ptrace_scope` needed):**
+
+```bash
+# Launch llama-server with libsensory_payload.so preloaded, binding to all interfaces (0.0.0.0)
+./target/release/sensory_injector --launch --host --senses-dir ./sensory_vectors -- \
+  ./llama-server -m /path/to/model.gguf --port 8080
+
+# Or manually via environment variables:
+LD_PRELOAD=/abs/path/to/libsensory_payload.so \
+SENSORY_HOST=0.0.0.0 \
+SENSORY_SENSES_DIR=/abs/path/to/sensory_vectors \
+./llama-server -m /path/to/model.gguf --port 8080
+```
+
+**Option 2 — Attach to an already-running `llama-server` (`x86_64` via `ptrace` + `dlopen`):**
+
+```bash
+# List running llama-server router & worker PIDs
+./target/release/sensory_injector --list llama-server
+
+# Auto-detect and inject into the active llama-server worker (+ auto-load senses, bind all interfaces)
+./target/release/sensory_injector --host --senses-dir ./sensory_vectors
+
+# Attach to a specific PID
+./target/release/sensory_injector 12345 --senses-dir ./sensory_vectors
+```
+
+> **Linux `ptrace` permissions:** Most distros set `kernel.yama.ptrace_scope = 1`, which blocks attaching to non-child processes without elevated privileges. Either use `--launch` (no root required), run the injector with `sudo`, or temporarily allow user-level attach with `sudo sysctl -w kernel.yama.ptrace_scope=0`.
+
 You can also set `SENSORY_SENSES_DIR` in the worker's environment to auto-load a folder immediately on attach, or trigger folder loading at runtime via `POST /load-dir`.
 
-By default the bridge binds to `http://127.0.0.1:7777`. Set `SENSORY_PORT` in the worker's environment to change the base port; if the port is already occupied (e.g., multiple injected Router Mode workers), the payload automatically scans `base..base+16` and logs the bound URL to the worker console.
+By default the bridge binds to `http://127.0.0.1:7777` (localhost only). Pass `--host` (defaults to `0.0.0.0`), `--host <ip>`, set `SENSORY_HOST=0.0.0.0`, or call `POST /rebind` at runtime to bind to all interfaces or a specific IP. Set `SENSORY_PORT` in the worker's environment to change the base port; if the port is already occupied (e.g., multiple injected Router Mode workers), the payload automatically scans `base..base+16` and logs the bound URL to the worker console.
 
 ### 2. Load a Control Vector & Trigger a Pulse
 
@@ -115,6 +152,7 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
 | `POST /pulse` | Queue a live ASR sensory impulse |
 | `POST /ambient` | Set (or clear with `0.0`) a continuous background sense |
 | `POST /config` | Update global layer bounds, steering mode, gating, keep-warm, or upload throttle |
+| `POST /rebind` | Rebind the bridge HTTP/SSE listener at runtime (e.g. `{"host":"0.0.0.0"}`) |
 | `POST /clear` | Clear active impulses (and ambient senses unless `impulses_only: true`) |
 | `POST /telemetry` | Enable/disable live `l_out` proprioception callback and set `probe_layer` |
 | `GET /telemetry` | Read latest proprioception sample and rolling 128-token history |
@@ -234,9 +272,11 @@ All endpoints accept and return JSON (`Content-Type: application/json`) with COR
 
 ## Notes & Troubleshooting
 
-- **Reloading a rebuilt DLL:** Windows does not reload an already-loaded DLL on a second `LoadLibraryW` call. Restart the `llama-server.exe` worker process before re-injecting a newly compiled `sensory_payload.dll`.
-- **Permissions:** If `OpenProcess` fails, run the injector terminal with the same elevation level as `llama-server.exe` (or as Administrator).
-- **Router Mode:** `sensory_injector.exe` prioritizes child worker processes that have `llama.dll` loaded and are not yet injected. Use `--list` to inspect all router and worker PIDs.
+- **Reloading a rebuilt payload:** Neither Windows (`LoadLibraryW`) nor Linux (`dlopen`) reloads an already-loaded library on a second attach. Restart the `llama-server` worker process before re-injecting a newly compiled `sensory_payload.dll` / `libsensory_payload.so`.
+- **Permissions:**
+  - **Windows:** If `OpenProcess` fails, run the injector terminal with the same elevation level as `llama-server.exe` (or as Administrator).
+  - **Linux:** If `PTRACE_ATTACH` fails with `EPERM`, use `--launch` (zero-root `LD_PRELOAD`), run with `sudo`, or set `sudo sysctl -w kernel.yama.ptrace_scope=0`.
+- **Router Mode:** `sensory_injector` prioritizes child worker processes that have `llama.dll` / `libllama.so` loaded and are not yet injected. Use `--list` to inspect all router and worker PIDs. On Linux with `--launch` (`LD_PRELOAD`), child workers inherit `LD_PRELOAD` and automatically bind sequential ports in `7777..7792`.
 
 ## License
 
