@@ -5,17 +5,20 @@ use crate::ffi::{
 };
 use crate::server::broadcast_sse;
 use crate::{ACTIVE_CTX_PTR, API, PROBE_LAYER, STATE};
+#[cfg(windows)]
 use once_cell::sync::Lazy;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(windows)]
 use retour::RawDetour;
 use std::cell::Cell;
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
+#[cfg(windows)]
+use std::sync::Mutex;
+use std::sync::OnceLock;
 
 static ORIG_PROCESS: OnceLock<FnLlamaProcess> = OnceLock::new();
 static ORIG_DECODE: OnceLock<FnLlamaDecode> = OnceLock::new();
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(windows)]
 static DETOURS: Lazy<Mutex<Vec<RawDetour>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 thread_local! {
@@ -315,7 +318,7 @@ unsafe extern "C" fn hooked_llama_decode(ctx: *mut c_void, batch: LlamaBatch) ->
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(windows)]
 pub unsafe fn install_hooks(api: &LlamaApi) -> Result<Vec<(String, usize)>, String> {
     let mut installed = Vec::new();
     let mut detours = DETOURS
@@ -366,36 +369,64 @@ pub unsafe fn install_hooks(api: &LlamaApi) -> Result<Vec<(String, usize)>, Stri
     Ok(installed)
 }
 
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(not(windows))]
 pub unsafe fn install_hooks(api: &LlamaApi) -> Result<Vec<(String, usize)>, String> {
     let mut installed = Vec::new();
     if let Some(addr) = api.process_addr {
         let orig: FnLlamaProcess = std::mem::transmute(addr);
         let _ = ORIG_PROCESS.set(orig);
-        installed.push(("llama_process (LD_PRELOAD)".to_string(), addr as usize));
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let patched = crate::elf_got::patch_symbol(
+            "llama_process",
+            hooked_llama_process as *const () as usize,
+            llama_process as *const () as usize,
+        );
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let patched = 0usize;
+        let label = if patched > 0 {
+            format!("llama_process (GOT x{})", patched)
+        } else {
+            "llama_process (LD_PRELOAD)".to_string()
+        };
+        installed.push((label, addr as usize));
     }
     if let Some(addr) = api.decode_addr {
         let orig: FnLlamaDecode = std::mem::transmute(addr);
         let _ = ORIG_DECODE.set(orig);
-        installed.push(("llama_decode (LD_PRELOAD)".to_string(), addr as usize));
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let patched = crate::elf_got::patch_symbol(
+            "llama_decode",
+            hooked_llama_decode as *const () as usize,
+            llama_decode as *const () as usize,
+        );
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let patched = 0usize;
+        let label = if patched > 0 {
+            format!("llama_decode (GOT x{})", patched)
+        } else {
+            "llama_decode (LD_PRELOAD)".to_string()
+        };
+        installed.push((label, addr as usize));
     }
     if installed.is_empty() {
-        return Err("No decode symbols could be interposed".to_string());
+        return Err("No decode symbols could be hooked".to_string());
     }
     Ok(installed)
 }
 
 pub unsafe fn disable_hooks() {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(windows)]
     if let Ok(mut detours) = DETOURS.lock() {
         for d in detours.iter() {
             let _ = d.disable();
         }
         detours.clear();
     }
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    crate::elf_got::restore_all();
 }
 
-#[cfg(all(unix, not(any(target_arch = "x86", target_arch = "x86_64"))))]
+#[cfg(unix)]
 #[no_mangle]
 pub unsafe extern "C" fn llama_process(
     ctx: *mut c_void,
@@ -415,7 +446,7 @@ pub unsafe extern "C" fn llama_process(
     hooked_llama_process(ctx, process_type, batch)
 }
 
-#[cfg(all(unix, not(any(target_arch = "x86", target_arch = "x86_64"))))]
+#[cfg(unix)]
 #[no_mangle]
 pub unsafe extern "C" fn llama_decode(ctx: *mut c_void, batch: LlamaBatch) -> i32 {
     if ORIG_DECODE.get().is_none() {
