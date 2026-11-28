@@ -196,5 +196,6 @@ jobs:
             release-files/sensory-bridge-*.zip \
             release-files/sensory-bridge-*.tar.gz \
             release-files/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "Sensory Bridge ${GITHUB_REF_NAME}" \
             --generate-notes
