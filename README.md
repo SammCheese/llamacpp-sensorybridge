@@ -45,6 +45,21 @@ Outputs:
 - Windows: `target\release\sensory_injector.exe`, `target\release\sensory_payload.dll`
 - Linux: `target/release/sensory_injector`, `target/release/libsensory_payload.so`
 
+### CI Builds & Verification
+
+Every push to `main` (and `v*` release tags) automatically builds Windows x64 and Linux x64 release archives via [.github/workflows/build.yml](.github/workflows/build.yml), generates `SHA256SUMS.txt` (for both the archives and inner binaries), and signs GitHub SLSA build provenance attestations:
+
+```bash
+# Verify SHA-256 checksums (Linux)
+sha256sum -c SHA256SUMS.txt
+
+# Verify SHA-256 checksum (Windows PowerShell)
+Get-FileHash -Algorithm SHA256 sensory-bridge-windows-x86_64.zip
+
+# Verify GitHub build provenance attestation
+gh attestation verify sensory-bridge-linux-x86_64.tar.gz --repo <owner>/<repo>
+```
+
 ## Usage
 
 ### 1A. Windows — Attach to a Running `llama-server.exe`

@@ -1,0 +1,200 @@
+name: Build Sensory Bridge
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            injector_bin: sensory_injector.exe
+            payload_lib: sensory_payload.dll
+            archive_ext: zip
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            injector_bin: sensory_injector
+            payload_lib: libsensory_payload.so
+            archive_ext: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Run unit tests
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --workspace --release --locked --target ${{ matrix.target }}
+
+      - name: Stage & package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "dist/sensory-bridge-${{ matrix.label }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.injector_bin }}" "$stage/"
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.payload_lib }}" "$stage/"
+          Copy-Item "LICENSE", "README.md" "$stage/"
+
+          $binSums = @()
+          foreach ($f in @("${{ matrix.injector_bin }}", "${{ matrix.payload_lib }}")) {
+            $h = (Get-FileHash -Algorithm SHA256 "$stage/$f").Hash.ToLowerInvariant()
+            $binSums += "$h  $f"
+          }
+          Set-Content -Path "$stage/SHA256SUMS.txt" -Value (($binSums -join "`n") + "`n") -Encoding utf8NoBOM -NoNewline
+
+          $archive = "dist/sensory-bridge-${{ matrix.label }}.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
+
+          $archHash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          $archName = Split-Path -Leaf $archive
+          Set-Content -Path "$archive.sha256" -Value "$archHash  $archName`n" -Encoding utf8NoBOM -NoNewline
+
+      - name: Stage & package release archive (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="dist/sensory-bridge-${{ matrix.label }}"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/${{ matrix.injector_bin }}" "$stage/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.payload_lib }}" "$stage/"
+          cp LICENSE README.md "$stage/"
+
+          (
+            cd "$stage"
+            sha256sum "${{ matrix.injector_bin }}" "${{ matrix.payload_lib }}" > SHA256SUMS.txt
+          )
+
+          archive="dist/sensory-bridge-${{ matrix.label }}.tar.gz"
+          tar -C dist -czf "$archive" "sensory-bridge-${{ matrix.label }}"
+          (
+            cd dist
+            sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256"
+          )
+
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sensory-bridge-${{ matrix.label }}
+          path: |
+            dist/sensory-bridge-${{ matrix.label }}.${{ matrix.archive_ext }}
+            dist/sensory-bridge-${{ matrix.label }}.${{ matrix.archive_ext }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  checksums-and-attest:
+    name: Verify Checksums & Attest Provenance
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          pattern: sensory-bridge-*
+          merge-multiple: true
+
+      - name: Verify per-build checksums & generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-files
+
+          # Verify each archive matches the SHA-256 computed on its build runner
+          for sumfile in *.sha256; do
+            sha256sum -c "$sumfile"
+          done
+
+          # Generate unified SHA256SUMS.txt for all release archives
+          sha256sum sensory-bridge-*.zip sensory-bridge-*.tar.gz > SHA256SUMS.txt
+
+          # Also record inner binary checksums in the job summary for transparency
+          {
+            echo "## Sensory Bridge Build Checksums"
+            echo ""
+            echo "Commit: \`${GITHUB_SHA}\`"
+            echo ""
+            echo "### Release Archives (\`SHA256SUMS.txt\`)"
+            echo '```text'
+            cat SHA256SUMS.txt
+            echo '```'
+            echo ""
+            echo "### Inner Binaries"
+            echo '```text'
+            echo "# windows-x86_64"
+            unzip -p sensory-bridge-windows-x86_64.zip SHA256SUMS.txt
+            echo "# linux-x86_64"
+            tar -xOf sensory-bridge-linux-x86_64.tar.gz sensory-bridge-linux-x86_64/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest build provenance (SLSA / Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-files/sensory-bridge-*.zip
+            release-files/sensory-bridge-*.tar.gz
+            release-files/SHA256SUMS.txt
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: sensory-bridge-release-bundle
+          path: |
+            release-files/sensory-bridge-*.zip
+            release-files/sensory-bridge-*.tar.gz
+            release-files/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release-files/sensory-bridge-*.zip \
+            release-files/sensory-bridge-*.tar.gz \
+            release-files/SHA256SUMS.txt \
+            --title "Sensory Bridge ${GITHUB_REF_NAME}" \
+            --generate-notes
